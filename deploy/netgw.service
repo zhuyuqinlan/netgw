@@ -16,6 +16,11 @@ Restart=on-failure
 RestartSec=3
 LimitNOFILE=65536
 
+# ACME 自动证书需要可写目录。配置文件位于 /etc/netgw 时，建议把
+# tls.tls_cert/tls.tls_key 指向 /var/lib/netgw/ 下；StateDirectory 会创建
+# 该目录并保证在 ProtectSystem=strict 下可写。
+StateDirectory=netgw
+
 # 安全加固：单二进制网关不需要特权与文件系统写入。
 NoNewPrivileges=true
 ProtectSystem=strict

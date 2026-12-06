@@ -1,8 +1,8 @@
 // Package config 加载并校验网关配置。
 //
-// 本项目仅依赖 Go 标准库，因此内置了一个只覆盖本项目所需语法子集的
-// YAML 解析器（见 yaml.go）：嵌套映射、列表、标量值、双引号字符串、
-// 行注释。完整 YAML 语法不在支持范围内。
+// 除内置 ACME 证书功能依赖 lego 外，本项目仅使用 Go 标准库，因此内置了
+// 一个只覆盖本项目所需语法子集的 YAML 解析器（见 yaml.go）：嵌套映射、
+// 列表、标量值、双引号字符串、行注释。完整 YAML 语法不在支持范围内。
 package config
 
 import (
@@ -20,10 +20,6 @@ type ListenerConfig struct {
 	// ReadHeaderTimeout 是读取请求头（含 TLS 握手后的首个请求）的
 	// 期限，防止慢连接长期占用 goroutine。
 	ReadHeaderTimeout time.Duration `yaml:"read_header_timeout"`
-	// TLSCertFile / TLSKeyFile 均非空时该端口启用 HTTPS（TLS 终止
-	// 在本网关）。按连接嗅探：同一端口可同时服务 HTTPS 与原始 TCP。
-	TLSCertFile string `yaml:"tls_cert"`
-	TLSKeyFile  string `yaml:"tls_key"`
 	// Backend 是该端口默认后端 TCP 地址：连接未命中任何前缀路由时，
 	// 整条连接原始透传到该地址。
 	Backend string `yaml:"backend"`
@@ -36,9 +32,21 @@ type ListenerConfig struct {
 	WebRoot string `yaml:"web_root"`
 }
 
-// TLSEnabled 返回该端口是否启用 HTTPS。
-func (l ListenerConfig) TLSEnabled() bool {
-	return l.TLSCertFile != "" || l.TLSKeyFile != ""
+// TLSConfig 是全局 TLS 配置：配置 tls_cert/tls_key 后，所有监听端口
+// 都启用 TLS（按连接首字节嗅探，非 TLS 流量原样透传，因此同一端口
+// 可同时服务 HTTPS 与原始 TCP）。所有端口共用同一份证书。
+type TLSConfig struct {
+	// TLSCertFile / TLSKeyFile 均非空时启用 HTTPS（TLS 终止在本网关）。
+	// 配置 acme 时，证书自动申请/续期后直接写入这两个路径。
+	TLSCertFile string `yaml:"tls_cert"`
+	TLSKeyFile  string `yaml:"tls_key"`
+	// ACME 是内置 ACME 自动证书配置；域名非空时启用。
+	ACME ACMEConfig `yaml:"acme"`
+}
+
+// Enabled 返回是否配置了 TLS 证书。
+func (t TLSConfig) Enabled() bool {
+	return t.TLSCertFile != "" || t.TLSKeyFile != ""
 }
 
 // ServerConfig 监听相关全局配置。
@@ -77,9 +85,38 @@ type LoggingConfig struct {
 	Level string `yaml:"level"`
 }
 
+// ACMEConfig 是内置 ACME 证书自动申请/续期配置（DNS-01）。
+type ACMEConfig struct {
+	// Domains 是证书覆盖的域名列表，非空即启用 ACME；首个为
+	// CommonName，通配符写作 "*.example.com"。
+	Domains []string `yaml:"domains"`
+	// Email 是 ACME 账户邮箱（续期通知）。
+	Email string `yaml:"email"`
+	// DNSProvider 是 DNS-01 服务商名称（lego 命名，如 alidns、
+	// cloudflare、dnspod、digitalocean、duckdns 等）。
+	DNSProvider string `yaml:"dns_provider"`
+	// Credentials 是服务商凭据，键名为该 provider 对应的环境变量
+	// （如 ALICLOUD_ACCESS_KEY、CF_DNS_API_TOKEN）。值支持
+	// "${ENV_NAME}" 形式引用环境变量，避免明文写入配置文件。
+	Credentials map[string]string `yaml:"credentials"`
+	// RenewDays 是提前续期天数：证书剩余有效期小于该值即续期。
+	RenewDays int `yaml:"renew_days"`
+	// CADir 是 ACME 目录地址，留空使用 Let's Encrypt 生产环境；
+	// 测试时可指向 staging 以规避速率限制。
+	CADir string `yaml:"ca_dir"`
+	// Resolvers 是 DNS-01 传播校验和域名/SOA 查询使用的递归 DNS。
+	// 留空则沿用系统 /etc/resolv.conf。默认使用公共 DNS，避免本机
+	// systemd-resolved（127.0.0.53）的负缓存拖慢校验。
+	Resolvers []string `yaml:"resolvers"`
+	// Retries 是申请/续期失败后的重试次数（首次之外），默认 2。
+	// 仅在可重试错误（网络、DNS 传播超时、ACME 服务端 5xx）上重试。
+	Retries int `yaml:"retries"`
+}
+
 // Config 顶层配置。
 type Config struct {
 	Server  ServerConfig  `yaml:"server"`
+	TLS     TLSConfig     `yaml:"tls"`
 	HTTP    HTTPConfig    `yaml:"http"`
 	Logging LoggingConfig `yaml:"logging"`
 }
@@ -99,6 +136,14 @@ func Defaults() *Config {
 		},
 		HTTP: HTTPConfig{
 			ConnectTimeout: 5 * time.Second,
+		},
+		TLS: TLSConfig{
+			ACME: ACMEConfig{
+				DNSProvider: "alidns",
+				RenewDays:   30,
+				Resolvers:   []string{"223.5.5.5", "119.29.29.29"},
+				Retries:     2,
+			},
 		},
 		Logging: LoggingConfig{
 			Level: "info",
@@ -159,6 +204,41 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("section logging: %w", err)
 	}
 
+	if err := applySection(root, "tls", func(m map[string]any) error {
+		if err := decodeString(m, "tls_cert", &cfg.TLS.TLSCertFile); err != nil {
+			return err
+		}
+		if err := decodeString(m, "tls_key", &cfg.TLS.TLSKeyFile); err != nil {
+			return err
+		}
+		return applySection(m, "acme", func(am map[string]any) error {
+			if err := decodeStringList(am, "domains", &cfg.TLS.ACME.Domains); err != nil {
+				return err
+			}
+			if err := decodeString(am, "email", &cfg.TLS.ACME.Email); err != nil {
+				return err
+			}
+			if err := decodeString(am, "dns_provider", &cfg.TLS.ACME.DNSProvider); err != nil {
+				return err
+			}
+			if err := decodeString(am, "ca_dir", &cfg.TLS.ACME.CADir); err != nil {
+				return err
+			}
+			if err := decodeInt(am, "renew_days", &cfg.TLS.ACME.RenewDays); err != nil {
+				return err
+			}
+			if err := decodeStringList(am, "resolvers", &cfg.TLS.ACME.Resolvers); err != nil {
+				return err
+			}
+			if err := decodeInt(am, "retries", &cfg.TLS.ACME.Retries); err != nil {
+				return err
+			}
+			return decodeStringMap(am, "credentials", &cfg.TLS.ACME.Credentials)
+		})
+	}); err != nil {
+		return nil, fmt.Errorf("section tls: %w", err)
+	}
+
 	return cfg, cfg.validate()
 }
 
@@ -177,9 +257,6 @@ func (c *Config) validate() error {
 		seen[l.Addr] = true
 		if l.Backend == "" {
 			return fmt.Errorf("listeners[%d] (%s): backend must not be empty", i, l.Addr)
-		}
-		if l.TLSEnabled() && (l.TLSCertFile == "" || l.TLSKeyFile == "") {
-			return fmt.Errorf("listeners[%d] (%s): tls_cert and tls_key must be configured together", i, l.Addr)
 		}
 		if l.ReadHeaderTimeout < 0 {
 			return fmt.Errorf("listeners[%d] (%s): read_header_timeout must not be negative", i, l.Addr)
@@ -222,6 +299,50 @@ func (c *Config) validate() error {
 	default:
 		return fmt.Errorf("logging.level must be one of debug/info/warn/error, got %q", c.Logging.Level)
 	}
+	if err := c.validateACME(); err != nil {
+		return err
+	}
+	return nil
+}
+
+// validateACME 校验全局 TLS 与 ACME 配置。
+func (c *Config) validateACME() error {
+	t := c.TLS
+	if t.Enabled() && (t.TLSCertFile == "" || t.TLSKeyFile == "") {
+		return fmt.Errorf("tls.tls_cert and tls.tls_key must be configured together")
+	}
+	a := t.ACME
+	if len(a.Domains) == 0 {
+		return nil
+	}
+	if !t.Enabled() {
+		return fmt.Errorf("tls.acme requires tls.tls_cert and tls.tls_key as certificate output paths")
+	}
+	for _, d := range a.Domains {
+		if strings.TrimSpace(d) == "" {
+			return fmt.Errorf("tls.acme.domains must not contain empty domain")
+		}
+	}
+	if a.Email == "" {
+		return fmt.Errorf("tls.acme.email must be configured")
+	}
+	if a.DNSProvider == "" {
+		return fmt.Errorf("tls.acme.dns_provider must not be empty")
+	}
+	if a.RenewDays <= 0 {
+		return fmt.Errorf("tls.acme.renew_days must be > 0")
+	}
+	if a.Retries < 0 {
+		return fmt.Errorf("tls.acme.retries must not be negative")
+	}
+	for i, r := range a.Resolvers {
+		if strings.TrimSpace(r) == "" {
+			return fmt.Errorf("tls.acme.resolvers[%d] must not be empty", i)
+		}
+	}
+	if len(a.Credentials) == 0 {
+		return fmt.Errorf("tls.acme.credentials must not be empty")
+	}
 	return nil
 }
 
@@ -248,6 +369,75 @@ func decodeString(m map[string]any, key string, dst *string) error {
 		return fmt.Errorf("field %s: expected string, got %T", key, v)
 	}
 	*dst = s
+	return nil
+}
+
+// decodeStringList 解码字符串列表（如 tls.acme.domains）。
+func decodeStringList(m map[string]any, key string, dst *[]string) error {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return nil
+	}
+	// 空列表占位（"key:" 后无列表项）按未配置处理。
+	if em, isMap := v.(map[string]any); isMap && len(em) == 0 {
+		return nil
+	}
+	items, ok := v.([]any)
+	if !ok {
+		return fmt.Errorf("field %s: expected a list, got %T", key, v)
+	}
+	out := make([]string, 0, len(items))
+	for i, item := range items {
+		s, ok := item.(string)
+		if !ok {
+			return fmt.Errorf("field %s[%d]: expected string, got %T", key, i, item)
+		}
+		out = append(out, s)
+	}
+	*dst = out
+	return nil
+}
+
+// decodeStringMap 解码字符串键值映射（如 acme.credentials）。
+func decodeStringMap(m map[string]any, key string, dst *map[string]string) error {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return nil
+	}
+	sub, ok := v.(map[string]any)
+	if !ok {
+		return fmt.Errorf("field %s: expected a mapping", key)
+	}
+	out := make(map[string]string, len(sub))
+	for k, sv := range sub {
+		if sv == nil {
+			continue
+		}
+		s, ok := sv.(string)
+		if !ok {
+			return fmt.Errorf("field %s.%s: expected string, got %T", key, k, sv)
+		}
+		out[k] = s
+	}
+	*dst = out
+	return nil
+}
+
+// decodeInt 解码整数（解析器把标量统一当字符串保存）。
+func decodeInt(m map[string]any, key string, dst *int) error {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return nil
+	}
+	s, ok := v.(string)
+	if !ok {
+		return fmt.Errorf("field %s: expected integer, got %T", key, v)
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(s))
+	if err != nil {
+		return fmt.Errorf("field %s: invalid integer %q", key, s)
+	}
+	*dst = n
 	return nil
 }
 
@@ -278,12 +468,6 @@ func decodeListeners(m map[string]any, key string, cfg *Config) error {
 			return fmt.Errorf("field %s[%d]: %w", key, i, err)
 		}
 		if err := decodeString(im, "backend", &l.Backend); err != nil {
-			return fmt.Errorf("field %s[%d]: %w", key, i, err)
-		}
-		if err := decodeString(im, "tls_cert", &l.TLSCertFile); err != nil {
-			return fmt.Errorf("field %s[%d]: %w", key, i, err)
-		}
-		if err := decodeString(im, "tls_key", &l.TLSKeyFile); err != nil {
 			return fmt.Errorf("field %s[%d]: %w", key, i, err)
 		}
 		if err := decodeDuration(im, "read_header_timeout", &l.ReadHeaderTimeout); err != nil {

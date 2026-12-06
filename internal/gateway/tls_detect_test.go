@@ -76,8 +76,8 @@ func TestGatewayMixedPortTLSAndTCP(t *testing.T) {
 	cfg := cfg1(t, addr, echoAddr, map[string]config.HTTPRoute{
 		"/": {Backend: strings.TrimPrefix(httpBackend.URL, "http://")},
 	})
-	cfg.Server.Listeners[0].TLSCertFile = certPath
-	cfg.Server.Listeners[0].TLSKeyFile = keyPath
+	cfg.TLS.TLSCertFile = certPath
+	cfg.TLS.TLSKeyFile = keyPath
 	startServer(t, cfg)
 
 	// 1) HTTPS：TLS 握手成功，命中 "/" 路由。
@@ -173,8 +173,8 @@ func TestGatewayTLSWithoutRoutes(t *testing.T) {
 	_ = gwLn.Close()
 
 	cfg := cfg1(t, addr, echoAddr, nil)
-	cfg.Server.Listeners[0].TLSCertFile = certPath
-	cfg.Server.Listeners[0].TLSKeyFile = keyPath
+	cfg.TLS.TLSCertFile = certPath
+	cfg.TLS.TLSKeyFile = keyPath
 	startServer(t, cfg)
 
 	// 1) TLS 客户端：解密后的明文透传。
@@ -239,8 +239,8 @@ func TestGatewayTLSHandshakeFailureNoCrash(t *testing.T) {
 	_ = gwLn.Close()
 
 	cfg := cfg1(t, addr, echoAddr, nil)
-	cfg.Server.Listeners[0].TLSCertFile = certPath
-	cfg.Server.Listeners[0].TLSKeyFile = keyPath
+	cfg.TLS.TLSCertFile = certPath
+	cfg.TLS.TLSKeyFile = keyPath
 	startServer(t, cfg)
 
 	// 构造握手必失败的连接：合法 TLS record 头（0x16 0x03 0x03）
@@ -287,8 +287,8 @@ func TestDetectTLSPartialRecord(t *testing.T) {
 		t.Fatalf("generate cert: %v", err)
 	}
 	cfg := cfg1(t, "127.0.0.1:0", "127.0.0.1:1", nil)
-	cfg.Server.Listeners[0].TLSCertFile = certPath
-	cfg.Server.Listeners[0].TLSKeyFile = keyPath
+	cfg.TLS.TLSCertFile = certPath
+	cfg.TLS.TLSKeyFile = keyPath
 	cfg.Server.Listeners[0].ReadHeaderTimeout = time.Second
 
 	srv, err := New(cfg, testLogger())

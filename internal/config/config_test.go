@@ -12,19 +12,20 @@ func testListener(addr string) ListenerConfig {
 }
 
 func TestValidateListeners(t *testing.T) {
-	// 合法：多端口，各自独立 backend / TLS / 路由。
+	// 合法：多端口，全局 TLS / 各自独立 backend / 路由。
 	cfg := Defaults()
+	cfg.TLS.TLSCertFile = "cert.pem"
+	cfg.TLS.TLSKeyFile = "key.pem"
 	cfg.Server.Listeners = []ListenerConfig{
 		{Addr: "0.0.0.0:8000", Backend: "127.0.0.1:8080"},
 		{Addr: "0.0.0.0:8443", Backend: "127.0.0.1:9090",
-			TLSCertFile: "cert.pem", TLSKeyFile: "key.pem",
 			Routes: map[string]HTTPRoute{"/api": {Backend: "127.0.0.1:9091"}}},
 	}
 	if err := cfg.validate(); err != nil {
 		t.Errorf("valid listeners rejected: %v", err)
 	}
-	if !cfg.Server.Listeners[1].TLSEnabled() || cfg.Server.Listeners[0].TLSEnabled() {
-		t.Error("TLS should be per-port")
+	if !cfg.TLS.Enabled() {
+		t.Error("global TLS should be enabled")
 	}
 
 	// 非法：重复地址。
@@ -46,8 +47,9 @@ func TestValidateListeners(t *testing.T) {
 
 	// 非法：TLS 证书与私钥必须成对。
 	badTLS := Defaults()
+	badTLS.TLS.TLSCertFile = "cert.pem"
 	badTLS.Server.Listeners = []ListenerConfig{
-		{Addr: "0.0.0.0:8000", Backend: "127.0.0.1:1", TLSCertFile: "cert.pem"},
+		{Addr: "0.0.0.0:8000", Backend: "127.0.0.1:1"},
 	}
 	if err := badTLS.validate(); err == nil {
 		t.Error("tls_cert without tls_key should be rejected")
@@ -95,8 +97,10 @@ listeners:
   - addr: "0.0.0.0:8443"
     backend: "127.0.0.1:9090"
     read_header_timeout: 5s
-    tls_cert: "cert.pem"
-    tls_key: "key.pem"
+
+tls:
+  tls_cert: "cert.pem"
+  tls_key: "key.pem"
 
 http:
   connect_timeout: 2s
@@ -130,8 +134,11 @@ logging:
 		t.Errorf("listener[0].routes[/web] = %+v", l0.Routes["/web"])
 	}
 	l1 := cfg.Server.Listeners[1]
-	if l1.Backend != "127.0.0.1:9090" || !l1.TLSEnabled() {
+	if l1.Backend != "127.0.0.1:9090" {
 		t.Errorf("listener[1] = %+v", l1)
+	}
+	if !cfg.TLS.Enabled() || cfg.TLS.TLSCertFile != "cert.pem" || cfg.TLS.TLSKeyFile != "key.pem" {
+		t.Errorf("global tls = %+v", cfg.TLS)
 	}
 	if l1.ReadHeaderTimeout != 5*time.Second {
 		t.Errorf("listener[1].read_header_timeout = %v", l1.ReadHeaderTimeout)
@@ -159,7 +166,7 @@ func TestLoadDefaults(t *testing.T) {
 	if l.Addr != "0.0.0.0:7822" || l.Backend != "127.0.0.1:8080" {
 		t.Errorf("default listener = %+v", l)
 	}
-	if l.TLSEnabled() {
+	if cfg.TLS.Enabled() {
 		t.Error("tls should be disabled by default")
 	}
 	if cfg.Server.ReadHeaderTimeout != 10*time.Second {
@@ -177,14 +184,16 @@ listeners:
   - addr: "0.0.0.0:30000"
     backend: "127.0.0.1:9000"
     read_header_timeout: 3s
-    tls_cert: "cert.pem"
-    tls_key: "key.pem"
     routes:
       "/api": "127.0.0.1:9090"
       "/web": "127.0.0.1:9091"
       "/static":
         backend: "127.0.0.1:9092"
         strip_prefix: true
+
+tls:
+  tls_cert: "cert.pem"
+  tls_key: "key.pem"
 
 http:
   connect_timeout: 2s
@@ -212,11 +221,11 @@ logging:
 	if l.ReadHeaderTimeout != 3*time.Second {
 		t.Errorf("read_header_timeout = %v", l.ReadHeaderTimeout)
 	}
-	if !l.TLSEnabled() {
+	if !cfg.TLS.Enabled() {
 		t.Error("tls should be enabled")
 	}
-	if l.TLSCertFile != "cert.pem" || l.TLSKeyFile != "key.pem" {
-		t.Errorf("tls files = %q / %q", l.TLSCertFile, l.TLSKeyFile)
+	if cfg.TLS.TLSCertFile != "cert.pem" || cfg.TLS.TLSKeyFile != "key.pem" {
+		t.Errorf("tls files = %q / %q", cfg.TLS.TLSCertFile, cfg.TLS.TLSKeyFile)
 	}
 	if cfg.HTTP.ConnectTimeout != 2*time.Second {
 		t.Errorf("connect_timeout = %v", cfg.HTTP.ConnectTimeout)
@@ -282,8 +291,8 @@ func TestLoadInvalidValues(t *testing.T) {
 		{"listener missing addr", "listeners:\n  - backend: \"1.2.3.4:80\"\n"},
 		{"listener missing backend", "listeners:\n  - addr: \"0.0.0.0:8000\"\n"},
 		{"duplicate addr", "listeners:\n  - addr: \"0.0.0.0:8000\"\n    backend: \"1.2.3.4:80\"\n  - addr: \"0.0.0.0:8000\"\n    backend: \"1.2.3.4:81\"\n"},
-		{"tls cert without key", "listeners:\n  - addr: \"0.0.0.0:8000\"\n    backend: \"1.2.3.4:80\"\n    tls_cert: \"cert.pem\"\n"},
-		{"tls key without cert", "listeners:\n  - addr: \"0.0.0.0:8000\"\n    backend: \"1.2.3.4:80\"\n    tls_key: \"key.pem\"\n"},
+		{"tls cert without key", "tls:\n  tls_cert: \"cert.pem\"\n"},
+		{"tls key without cert", "tls:\n  tls_key: \"key.pem\"\n"},
 		{"route prefix without slash", "listeners:\n  - addr: \"0.0.0.0:8000\"\n    backend: \"1.2.3.4:80\"\n    routes:\n      \"api\": \"1.2.3.4:81\"\n"},
 		{"route empty backend", "listeners:\n  - addr: \"0.0.0.0:8000\"\n    backend: \"1.2.3.4:80\"\n    routes:\n      \"/api\": \"\"\n"},
 	}
@@ -370,5 +379,219 @@ nested:
 	routes, ok := n1["routes"].(map[string]any)
 	if !ok || routes["/api"] != "127.0.0.1:9091" {
 		t.Errorf("nested[0].routes = %+v", n1["routes"])
+	}
+}
+
+func TestLoadACME(t *testing.T) {
+	content := `
+listeners:
+  - addr: "0.0.0.0:443"
+    backend: "127.0.0.1:8080"
+
+tls:
+  tls_cert: "/etc/netgw/cert.pem"
+  tls_key: "/etc/netgw/key.pem"
+  acme:
+    domains:
+      - "zhuyuqinlan.top"
+      - "*.zhuyuqinlan.top"
+    email: "me@example.com"
+    renew_days: 21
+    credentials:
+      ALICLOUD_ACCESS_KEY: "key"
+      ALICLOUD_SECRET_KEY: "${ALICLOUD_SECRET_KEY}"
+`
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	a := cfg.TLS.ACME
+	if len(a.Domains) != 2 || a.Domains[1] != "*.zhuyuqinlan.top" {
+		t.Errorf("acme.domains = %v", a.Domains)
+	}
+	if !cfg.TLS.Enabled() || cfg.TLS.TLSCertFile != "/etc/netgw/cert.pem" || cfg.TLS.TLSKeyFile != "/etc/netgw/key.pem" {
+		t.Errorf("acme should reuse tls.tls_cert/tls.tls_key: %+v", cfg.TLS)
+	}
+	if a.Email != "me@example.com" {
+		t.Errorf("email = %q", a.Email)
+	}
+	if a.DNSProvider != "alidns" {
+		t.Errorf("dns_provider default = %q", a.DNSProvider)
+	}
+	if a.RenewDays != 21 {
+		t.Errorf("renew_days = %d", a.RenewDays)
+	}
+	if a.Credentials["ALICLOUD_SECRET_KEY"] != "${ALICLOUD_SECRET_KEY}" {
+		t.Errorf("credentials not preserved: %v", a.Credentials)
+	}
+}
+
+func TestACMEDefaultsRenewDays(t *testing.T) {
+	content := `
+listeners:
+  - addr: "0.0.0.0:443"
+    backend: "127.0.0.1:8080"
+
+tls:
+  tls_cert: "cert.pem"
+  tls_key: "key.pem"
+  acme:
+    domains:
+      - "example.com"
+    email: "me@example.com"
+    credentials:
+      ALICLOUD_ACCESS_KEY: "key"
+      ALICLOUD_SECRET_KEY: "secret"
+`
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.TLS.ACME.RenewDays != 30 {
+		t.Errorf("renew_days default = %d, want 30", cfg.TLS.ACME.RenewDays)
+	}
+}
+
+func TestLoadACMEResolversAndRetries(t *testing.T) {
+	content := `
+listeners:
+  - addr: "0.0.0.0:443"
+    backend: "127.0.0.1:8080"
+
+tls:
+  tls_cert: "cert.pem"
+  tls_key: "key.pem"
+  acme:
+    domains:
+      - "example.com"
+    email: "me@example.com"
+    resolvers:
+      - "1.1.1.1"
+      - "8.8.8.8:53"
+    retries: 5
+    credentials:
+      ALICLOUD_ACCESS_KEY: "key"
+      ALICLOUD_SECRET_KEY: "secret"
+`
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	a := cfg.TLS.ACME
+	if len(a.Resolvers) != 2 || a.Resolvers[0] != "1.1.1.1" || a.Resolvers[1] != "8.8.8.8:53" {
+		t.Errorf("resolvers = %v", a.Resolvers)
+	}
+	if a.Retries != 5 {
+		t.Errorf("retries = %d, want 5", a.Retries)
+	}
+}
+
+func TestACMEDefaultsResolversAndRetries(t *testing.T) {
+	content := `
+listeners:
+  - addr: "0.0.0.0:443"
+    backend: "127.0.0.1:8080"
+
+tls:
+  tls_cert: "cert.pem"
+  tls_key: "key.pem"
+  acme:
+    domains:
+      - "example.com"
+    email: "me@example.com"
+    credentials:
+      ALICLOUD_ACCESS_KEY: "key"
+      ALICLOUD_SECRET_KEY: "secret"
+`
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	a := cfg.TLS.ACME
+	if len(a.Resolvers) == 0 {
+		t.Error("resolvers default should be public DNS")
+	}
+	if a.Retries != 2 {
+		t.Errorf("retries default = %d, want 2", a.Retries)
+	}
+}
+
+func TestValidateACME(t *testing.T) {
+	base := func() *Config {
+		cfg := Defaults()
+		cfg.TLS.TLSCertFile = "/etc/netgw/cert.pem"
+		cfg.TLS.TLSKeyFile = "/etc/netgw/key.pem"
+		cfg.TLS.ACME = ACMEConfig{
+			Domains:     []string{"example.com"},
+			Email:       "me@example.com",
+			DNSProvider: "alidns",
+			RenewDays:   30,
+			Credentials: map[string]string{
+				"ALICLOUD_ACCESS_KEY": "key",
+				"ALICLOUD_SECRET_KEY": "secret",
+			},
+		}
+		cfg.Server.Listeners = []ListenerConfig{{
+			Addr:    "0.0.0.0:443",
+			Backend: "127.0.0.1:8080",
+		}}
+		return cfg
+	}
+
+	if err := base().validate(); err != nil {
+		t.Fatalf("valid ACME config rejected: %v", err)
+	}
+
+	missingEmail := base()
+	missingEmail.TLS.ACME.Email = ""
+	if err := missingEmail.validate(); err == nil {
+		t.Error("missing acme.email should be rejected")
+	}
+
+	missingCred := base()
+	missingCred.TLS.ACME.Credentials = nil
+	if err := missingCred.validate(); err == nil {
+		t.Error("missing credentials should be rejected")
+	}
+
+	negativeRetries := base()
+	negativeRetries.TLS.ACME.Retries = -1
+	if err := negativeRetries.validate(); err == nil {
+		t.Error("negative retries should be rejected")
+	}
+
+	emptyResolver := base()
+	emptyResolver.TLS.ACME.Resolvers = []string{"223.5.5.5", " "}
+	if err := emptyResolver.validate(); err == nil {
+		t.Error("empty resolver should be rejected")
+	}
+
+	// acme 必须配合全局 tls.tls_cert/tls_key 作为输出路径。
+	missingKey := base()
+	missingKey.TLS.TLSKeyFile = ""
+	if err := missingKey.validate(); err == nil {
+		t.Error("acme without tls_key should be rejected")
+	}
+
+	emptyDomain := base()
+	emptyDomain.TLS.ACME.Domains = []string{"example.com", " "}
+	if err := emptyDomain.validate(); err == nil {
+		t.Error("empty acme domain should be rejected")
 	}
 }

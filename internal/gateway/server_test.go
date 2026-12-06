@@ -239,8 +239,8 @@ func TestGatewayHTTPS(t *testing.T) {
 	cfg := cfg1(t, addr, backendAddr, map[string]config.HTTPRoute{
 		"/": {Backend: backendAddr}, // TLS 终止后命中路由走 HTTP 反代
 	})
-	cfg.Server.Listeners[0].TLSCertFile = certPath
-	cfg.Server.Listeners[0].TLSKeyFile = keyPath
+	cfg.TLS.TLSCertFile = certPath
+	cfg.TLS.TLSKeyFile = keyPath
 	startServer(t, cfg)
 
 	client := &http.Client{
@@ -262,7 +262,7 @@ func TestGatewayHTTPS(t *testing.T) {
 
 	// 配置不完整（缺 key）应在 config 校验时报错。
 	bad := cfg1(t, "127.0.0.1:0", "127.0.0.1:1", nil)
-	bad.Server.Listeners[0].TLSCertFile = certPath
+	bad.TLS.TLSCertFile = certPath
 	if err := bad.Validate(); err == nil {
 		t.Error("tls_cert without tls_key should fail validation")
 	}
@@ -623,4 +623,42 @@ func writePEM(path, blockType string, der []byte, mode os.FileMode) error {
 	}
 	defer f.Close()
 	return pem.Encode(f, &pem.Block{Type: blockType, Bytes: der})
+}
+
+// TestNewWithACMECertUsesExistingFiles 验证：当 ACME 证书已存在且未
+// 临期时，New 直接复用磁盘文件，不发网络请求。
+func TestNewWithACMECertUsesExistingFiles(t *testing.T) {
+	dir := t.TempDir()
+	certPath := filepath.Join(dir, "cert.pem")
+	keyPath := filepath.Join(dir, "key.pem")
+	if err := writeSelfSignedCert(certPath, keyPath); err != nil {
+		t.Fatalf("generate cert: %v", err)
+	}
+
+	cfg := config.Defaults()
+	cfg.TLS.TLSCertFile = certPath
+	cfg.TLS.TLSKeyFile = keyPath
+	cfg.TLS.ACME.Domains = []string{"localhost"}
+	cfg.TLS.ACME.Email = "test@example.com"
+	cfg.TLS.ACME.RenewDays = 0 // 证书 24h 后过期，设为 0 避免触发续期
+	cfg.TLS.ACME.Credentials = map[string]string{
+		"ALICLOUD_ACCESS_KEY": "key",
+		"ALICLOUD_SECRET_KEY": "secret",
+	}
+	cfg.Server.Listeners = []config.ListenerConfig{{
+		Addr:    "127.0.0.1:0",
+		Backend: "127.0.0.1:1",
+	}}
+
+	srv, err := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if srv.cfg.TLS.TLSCertFile != certPath || srv.cfg.TLS.TLSKeyFile != keyPath {
+		t.Errorf("cert paths = %q / %q, want %q / %q",
+			srv.cfg.TLS.TLSCertFile, srv.cfg.TLS.TLSKeyFile, certPath, keyPath)
+	}
+	if srv.acme == nil {
+		t.Error("acme manager should be initialized when tls.acme.domains is set")
+	}
 }

@@ -12,7 +12,9 @@ import (
 	"net/http"
 	"path/filepath"
 	"sync"
+	"time"
 
+	"netgw/internal/acme"
 	"netgw/internal/config"
 	"netgw/internal/proxy"
 )
@@ -55,6 +57,8 @@ type Server struct {
 	conns   map[net.Conn]struct{}
 	// wg 等待全部连接处理 goroutine 结束。
 	wg sync.WaitGroup
+	// acme 是内置 ACME 证书管理器（未启用 ACME 时为 nil）。
+	acme *acme.Manager
 	// closed 标记服务进入关闭流程。
 	closed  bool
 	closeMu sync.Mutex
@@ -116,6 +120,22 @@ func New(cfg *config.Config, logger *slog.Logger) (*Server, error) {
 			}
 		}
 		s.ports[lc.Addr] = p
+	}
+
+	// 内置 ACME：启动期确保证书可用（缺失则申请，临期则续期）。
+	// 证书写入全局 tls.tls_cert/tls_key，所有端口共用并复用磁盘热重载。
+	if len(cfg.TLS.ACME.Domains) > 0 {
+		mgr, err := acme.New(cfg, logger)
+		if err != nil {
+			return nil, err
+		}
+		acmeCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		err = mgr.EnsureAll(acmeCtx)
+		cancel()
+		if err != nil {
+			return nil, fmt.Errorf("gateway: acme init: %w", err)
+		}
+		s.acme = mgr
 	}
 	return s, nil
 }

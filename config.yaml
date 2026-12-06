@@ -11,7 +11,20 @@
 #   routes.<prefix>.strip_prefix   选填，默认 false
 #   routes.<prefix>.web_root       选填
 #   web_root           选填（端口级静态站点）
-#   tls_cert / tls_key 选填，必须成对出现
+#   tls                选填（顶层，所有端口共用）：证书与 ACME 自动证书
+#   tls.tls_cert / tls.tls_key  选填，必须成对出现；配置后所有端口启用 HTTPS
+#   tls.acme.domains            选填，配置后由内置 ACME 自动申请/续期证书并
+#                               直接写入 tls.tls_cert/tls.tls_key
+#   tls.acme.email              使用 acme 时必填
+#   tls.acme.dns_provider       选填，默认 alidns（支持 alidns/cloudflare/
+#                               dnspod/digitalocean/duckdns/namecheap/
+#                               hetzner/gandi/vultr/linode）
+#   tls.acme.credentials        使用 acme 时必填，键名为 provider 的环境变量名
+#   tls.acme.renew_days         选填，默认 30（剩余有效期小于该值即续期）
+#   tls.acme.ca_dir             选填，默认 Let's Encrypt 生产环境
+#   tls.acme.resolvers          选填，DNS-01 传播校验用的递归 DNS，默认公共
+#                               DNS（223.5.5.5、119.29.29.29）；留空用系统配置
+#   tls.acme.retries            选填，默认 2（失败后的重试次数）
 #   read_header_timeout 选填，默认 10s（listener 内配置则覆盖该端口）
 #   http.connect_timeout 选填，默认 5s
 #   logging.level      选填，默认 "info"
@@ -34,14 +47,22 @@
 # 端口 web_root 与步骤 3/4 对 HTTP 失效（仅剩透传兜底）。
 #
 # ─────────────────────────────────────────────────────────
-# TLS：tls_cert + tls_key 同时配置即启用 HTTPS。按连接首字节嗅探，
-# 同一端口同时服务 HTTPS 与原始 TCP；各端口可用不同证书；
+# TLS：tls.tls_cert + tls.tls_key 同时配置即全局启用 HTTPS，所有监听端口
+# 共用同一份证书。按连接首字节嗅探，同一端口同时服务 HTTPS 与原始 TCP；
 # 证书缺失或损坏时启动直接报错，不静默降级为 HTTP。
+#
+# 注意：TLS 是全局配置，不能按端口使用不同证书；启用后所有端口的 TLS
+# 都在网关终止，后端不会再收到原始 TLS 流量。
+#
+# 在 tls.acme 中配置 domains 后，由网关内置的 ACME 客户端（基于 lego）
+# 自动申请并续期证书，无需再运行 renew.sh：证书直接写入 tls.tls_cert /
+# tls.tls_key，续期后由热重载机制自动生效。账户密钥与注册信息只保存在
+# 内存中，不产生中间文件。凭据支持明文或 "${ENV_NAME}" 环境变量引用。
 #
 # ─────────────────────────────────────────────────────────
 # 注意：配置了 routes 或 web_root 的端口是"HTTP 感知"端口——合法
-# HTTP 请求进上面的处理链；未配置两者的端口 HTTP 请求也整条透传，
-# 零解析开销，适合 Minecraft 等任意协议。
+# HTTP 请求进上面的处理链；未配置两者的端口不做 HTTP 解析（启用全局
+# TLS 时仍会做首字节 TLS 嗅探），适合 Minecraft 等任意协议。
 
 # 全局默认请求头读取期限（listener 未单独配置时生效）。选填。
 # read_header_timeout: 10s
@@ -58,16 +79,56 @@ listeners:
   #       web_root: "/var/www/webadmin"     #   选填：见"生效顺序"第 2 步
   #   web_root: "/var/www/mysite"           # 选填：见"生效顺序"第 3 步
 
-  # 例 2：HTTPS 端口——独立证书与后端
+  # 例 2：HTTPS 端口——证书由顶层 tls 统一提供
   # - addr: "0.0.0.0:8443"
   #   backend: "127.0.0.1:9090"
-  #   tls_cert: "/etc/netgw/cert.pem"       # 必须成对
-  #   tls_key: "/etc/netgw/key.pem"
   #   read_header_timeout: 5s               # 端口级覆盖全局
 
   # 例 3：纯透传端口——不配 routes/web_root，任意协议零开销透传
   # - addr: "0.0.0.0:29000"
   #   backend: "127.0.0.1:10000"
+
+  # 例 4：自动证书端口——顶层 tls.acme.domains 配置域名后自动签发
+  # - addr: "0.0.0.0:443"
+  #   backend: "127.0.0.1:8080"
+
+# 全局 TLS / 自动证书（ACME）。证书直接写入 tls.tls_cert/tls.tls_key；
+# 账户密钥与注册信息只保存在内存中，不落盘。首次启动（证书不存在）会
+# 同步申请，之后每 12 小时检查一次，剩余有效期小于 renew_days 才续期。
+# tls:
+#   tls_cert: "/var/lib/netgw/cert.pem"     # 所有端口共用，必须成对
+#   tls_key: "/var/lib/netgw/key.pem"
+#   acme:
+#     domains:
+#       - "zhuyuqinlan.top"
+#       - "*.zhuyuqinlan.top"
+#     email: "you@example.com"
+#     dns_provider: "alidns"                # 选填，默认 alidns
+#     renew_days: 30                        # 选填，默认 30
+#     # 传播校验用公共 DNS，避免本机 systemd-resolved 的负缓存误判。
+#     # 留空则退回系统 /etc/resolv.conf。默认 223.5.5.5、119.29.29.29。
+#     # resolvers: ["223.5.5.5", "119.29.29.29"]
+#     retries: 2                            # 选填，失败后的重试次数
+#     # ca_dir: "https://acme-staging-v02.api.letsencrypt.org/directory"  # 测试用
+#     credentials:                          # 键名 = provider 的环境变量名
+#       ALICLOUD_ACCESS_KEY: "your-access-key"      # 也支持 "${ALICLOUD_ACCESS_KEY}"
+#       ALICLOUD_SECRET_KEY: "your-secret-key"
+#       # ALICLOUD_REGION_ID: "cn-hangzhou"         # 选填
+#       # ALICLOUD_SECURITY_TOKEN: "..."            # 选填（STS 临时凭据）
+#
+# 其他 provider 的 credentials 示例（把上面 dns_provider 改成对应名称）：
+#   cloudflare:   CF_DNS_API_TOKEN: "${CF_DNS_API_TOKEN}"
+#                 或 CF_API_EMAIL + CF_API_KEY
+#   dnspod:       DNSPOD_API_KEY: "..."
+#   digitalocean: DO_AUTH_TOKEN: "..."
+#   duckdns:      DUCKDNS_TOKEN: "..."
+#   namecheap:    NAMECHEAP_API_USER: "..." + NAMECHEAP_API_KEY: "..."
+#   hetzner:      HETZNER_API_KEY: "..."
+#   gandi:        GANDI_API_KEY: "..."
+#   vultr:        VULTR_API_KEY: "..."
+#   linode:       LINODE_TOKEN: "..."
+# 各 provider 还支持 *_TTL、*_PROPAGATION_TIMEOUT 等可选环境变量，
+# 同样写在 credentials 下即可。
 
 http:
   # connect_timeout: 5s          # 连接后端超时（全部端口共用），选填

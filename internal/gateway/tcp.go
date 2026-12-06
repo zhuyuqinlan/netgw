@@ -74,25 +74,25 @@ func (s *Server) listenAndServe() error {
 		byAddr[pc.cfg.Addr] = ln
 	}
 
-	// 按端口配置 TLS：各端口可用不同证书（各自热重载）。
+	// 全局 TLS：配置 tls.tls_cert/tls_key 后所有端口共用同一份证书，
+	// 通过同一个热重载器按文件状态自动加载新证书。
+	var sharedTLS *tls.Config
+	if s.cfg.TLS.Enabled() {
+		reloader, cerr := newCertReloader(s.cfg.TLS.TLSCertFile, s.cfg.TLS.TLSKeyFile)
+		if cerr != nil {
+			for _, l := range lns {
+				_ = l.Close()
+			}
+			return fmt.Errorf("gateway: load tls cert: %w", cerr)
+		}
+		sharedTLS = &tls.Config{ //nolint:gosec // MinVersion 显式设置
+			GetCertificate: reloader.GetCertificate,
+			MinVersion:     tls.VersionTLS12,
+		}
+	}
 	for _, pc := range s.ports {
-		if pc.cfg.TLSEnabled() {
-			reloader, cerr := newCertReloader(pc.cfg.TLSCertFile, pc.cfg.TLSKeyFile)
-			if cerr != nil {
-				for _, l := range lns {
-					_ = l.Close()
-				}
-				return fmt.Errorf("gateway: load tls cert for %s: %w", pc.cfg.Addr, cerr)
-			}
-			// 不在 Listener 层整体包装 TLS：每条连接进入处理流程后按
-			// 首字节嗅探是否 TLS 握手（detectTLS），使同一端口同时
-			// 服务 HTTPS 与原始 TCP（非 TLS 连接不受影响）。
-			// GetCertificate 在每次 TLS 握手时按文件 mtime/size 热重载
-			// 证书：替换文件（含先删后写）后无需重启，新连接即用新证书。
-			pc.tlsCfg = &tls.Config{ //nolint:gosec // MinVersion 显式设置
-				GetCertificate: reloader.GetCertificate,
-				MinVersion:     tls.VersionTLS12,
-			}
+		if sharedTLS != nil {
+			pc.tlsCfg = sharedTLS
 		}
 	}
 
@@ -107,6 +107,11 @@ func (s *Server) listenAndServe() error {
 			"tls", pc.tlsCfg != nil,
 			"backend", pc.cfg.Backend,
 			"http_routes", len(pc.cfg.Routes))
+	}
+
+	// 启动 ACME 后台续期检查（证书已由 New 在启动期确保可用）。
+	if s.acme != nil {
+		s.acme.Start()
 	}
 
 	// 每个监听器一个 Accept 循环，任一退出即触发整体退出。
@@ -483,6 +488,10 @@ func (l *oneConnListener) Addr() net.Addr { return l.conn.LocalAddr() }
 // shutdown 优雅关闭：关闭监听与 HTTP 服务器，
 // 等待活跃连接结束；超时后强制关闭全部剩余连接。
 func (s *Server) shutdown(ctx context.Context) error {
+	// 停止 ACME 后台续期检查。
+	if s.acme != nil {
+		s.acme.Stop()
+	}
 	// 关闭全部监听器（含尚未开始 Accept 的多端口监听器）。
 	s.closeListeners()
 	// 关闭全部端口的 HTTP 服务器：one-conn 监听被关闭并等待
