@@ -110,7 +110,9 @@ exit 0
 EOF
   chmod 755 "$ctrl/postinst" "$ctrl/prerm" "$ctrl/postrm"
 
-  dpkg-deb --root-owner-group --build "$pkgroot" "$outfile.tmp"
+  # 固定 xz 压缩：dpkg-deb 1.22+ 默认 zstd，而 debsigs 无法解析 .zst 成员，
+  # 会静默只对 debian-binary 签名（_gpgorigin 失效）；xz 兼容 dpkg 1.17+。
+  dpkg-deb -Zxz --root-owner-group --build "$pkgroot" "$outfile.tmp"
   mv "$outfile.tmp" "$outfile"
   echo "pack-linux-pkg: created $outfile (deb $deb_arch)"
 

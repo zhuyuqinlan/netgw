@@ -32,6 +32,10 @@ for deb in "${debs[@]}"; do
     continue
   fi
   debsigs --sign=origin --default-key "$GPG_KEY_ID" "$deb"
+  # debsigs 遇到无法解析的成员格式（如 dpkg-deb 的 zstd）会返回成功但只签
+  # debian-binary，这里立刻用同一套逻辑验签，避免发布损坏的 _gpgorigin。
+  "$(dirname "${BASH_SOURCE[0]}")/verify-deb-signature.sh" "$deb" >/dev/null \
+    || die "debsigs 生成的 deb 签名无效（成员压缩格式不受支持？）: $deb"
   echo "sign-artifacts: 已签名 $deb"
   signed=$((signed + 1))
 done
