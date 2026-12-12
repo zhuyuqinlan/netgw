@@ -179,10 +179,18 @@ jobs:
           echo "签名密钥指纹: $keyid"
 
       - name: Sign deb/rpm
-        run: ./scripts/sign-artifacts.sh dist
+        run: |
+          ./scripts/sign-artifacts.sh dist 2>&1 | tee "$RUNNER_TEMP/sign.log"
 
       - name: Verify signatures
-        run: ./scripts/verify-signatures.sh dist
+        run: |
+          ./scripts/verify-signatures.sh dist 2>&1 | tee "$RUNNER_TEMP/verify.log"
+
+      - name: Report signature failure
+        if: failure()
+        run: |
+          msg="$(tail -6 "$RUNNER_TEMP/sign.log" "$RUNNER_TEMP/verify.log" 2>/dev/null | tr '\n' ' ' || true)"
+          echo "::error title=签名或校验失败::${msg:-日志缺失}"
 
       - name: Bundle verification helper
         run: install -m 0755 scripts/verify-deb-signature.sh dist/netgw-verify-deb-signature.sh
