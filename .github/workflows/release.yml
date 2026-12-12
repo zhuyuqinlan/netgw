@@ -1,6 +1,6 @@
 name: Release
 
-# 推送 v* Tag 时自动构建、打包并发布 GitHub Release。
+# 推送 v* Tag 时自动构建、打包、GPG 签名并发布 GitHub Release。
 on:
   push:
     tags:
@@ -142,19 +142,68 @@ jobs:
           merge-multiple: true
 
       - name: Install verification tools
-        run: sudo apt-get update && sudo apt-get install -y rpm file zip unzip
+        run: sudo apt-get update && sudo apt-get install -y rpm file zip unzip debsigs gnupg
 
-      - name: Verify artifacts
+      - name: Prepare dist
         run: |
           mkdir -p dist
           mv artifacts/netgw-* dist/
-          ./scripts/verify-artifacts.sh dist "${{ steps.version.outputs.version }}"
+
+      - name: Import signing key
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+        run: |
+          if [ -z "${GPG_PRIVATE_KEY}" ]; then
+            echo "缺少仓库 secret GPG_PRIVATE_KEY，无法签名 deb/rpm" >&2
+            exit 1
+          fi
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          mkdir -p "$GNUPGHOME"
+          chmod 700 "$GNUPGHOME"
+          if grep -q "BEGIN PGP PRIVATE KEY" <<<"$GPG_PRIVATE_KEY"; then
+            printf '%s\n' "$GPG_PRIVATE_KEY" | gpg --batch --import
+          else
+            printf '%s' "$GPG_PRIVATE_KEY" | base64 -d | gpg --batch --import
+          fi
+          keyid="$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr:/{print $10; exit}')"
+          if [ -z "$keyid" ]; then
+            echo "导入的私钥中没有可用的签名密钥" >&2
+            exit 1
+          fi
+          echo "GNUPGHOME=$GNUPGHOME" >> "$GITHUB_ENV"
+          echo "GPG_KEY_ID=$keyid" >> "$GITHUB_ENV"
+          gpg --armor --export "$keyid" > dist/netgw-signing-key.asc
+          mkdir -p "$RUNNER_TEMP/rpmdb"
+          rpm --dbpath "$RUNNER_TEMP/rpmdb" --import dist/netgw-signing-key.asc
+          echo "RPM_DBPATH=$RUNNER_TEMP/rpmdb" >> "$GITHUB_ENV"
+          echo "签名密钥指纹: $keyid"
+
+      - name: Sign deb/rpm
+        run: ./scripts/sign-artifacts.sh dist
+
+      - name: Verify signatures
+        run: ./scripts/verify-signatures.sh dist
+
+      - name: Bundle verification helper
+        run: install -m 0755 scripts/verify-deb-signature.sh dist/netgw-verify-deb-signature.sh
+
+      - name: Verify artifacts
+        run: ./scripts/verify-artifacts.sh dist "${{ steps.version.outputs.version }}"
+
+      - name: Generate SHA256SUMS
+        run: |
+          shopt -s nullglob
+          cd dist
+          files=(netgw-*.zip netgw-*.deb netgw-*.rpm netgw-signing-key.asc netgw-verify-deb-signature.sh)
+          [[ ${#files[@]} -gt 0 ]] || { echo "dist 中没有可校验的产物" >&2; exit 1; }
+          sha256sum "${files[@]}" > SHA256SUMS
+          cat SHA256SUMS
 
       - name: Upload combined artifacts
         uses: actions/upload-artifact@v4
         with:
           name: release-bundle
-          path: dist/netgw-*
+          path: dist/*
           if-no-files-found: error
           retention-days: 3
 
@@ -207,6 +256,10 @@ jobs:
             echo "| \`netgw-${{ steps.version.outputs.version }}-linux-{amd64,arm64}.deb\` | Debian/Ubuntu |"
             echo "| \`netgw-${{ steps.version.outputs.version }}-linux-{amd64,arm64}.rpm\` | RHEL/Fedora/SUSE |"
             echo "| \`netgw-${{ steps.version.outputs.version }}-darwin-{amd64,arm64}.zip\` | macOS |"
+            echo "| \`netgw-signing-key.asc\` | 发布签名公钥 |"
+            echo "| \`SHA256SUMS\` | SHA-256 校验和 |"
+            echo
+            echo "Linux deb/rpm 均已使用 GPG 签名；校验方式见 README「校验发行包」。"
             echo
             if [ -n "$prev" ]; then
               echo "**完整变更**：https://github.com/${GITHUB_REPOSITORY}/compare/${prev}...${tag}"
@@ -234,13 +287,15 @@ jobs:
           body_path: release-notes.md
           draft: false
           prerelease: ${{ contains(github.ref_name, '-') }} # v1.0.0-rc1 → prerelease
-          files: dist/netgw-*
+          files: |
+            dist/netgw-*
+            dist/SHA256SUMS
           fail_on_unmatched_files: true
 
       - name: Upload to existing release
         if: steps.existing.outputs.exists == 'true'
         run: |
-          gh release upload "${{ github.ref_name }}" dist/netgw-* --repo "${{ github.repository }}" --clobber
+          gh release upload "${{ github.ref_name }}" dist/netgw-* dist/SHA256SUMS --repo "${{ github.repository }}" --clobber
           gh release edit "${{ github.ref_name }}" --repo "${{ github.repository }}" --notes-file release-notes.md
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -36,7 +36,28 @@ make run                        # 自动生成 config.local.yaml 并启动
 | `netgw-<版本>-linux-{amd64,arm64}.rpm` | RHEL/Fedora/SUSE |
 | `netgw-<版本>-darwin-{amd64,arm64}.zip` | macOS |
 
-产物文件名、包元数据与 `netgw -version` 输出中的版本号一致。
+产物文件名、包元数据与 `netgw -version` 输出中的版本号一致。Linux 的 deb/rpm
+均使用发布密钥做过 GPG 签名，Release 同时附带 `SHA256SUMS` 校验和与
+`netgw-signing-key.asc` 公钥。
+
+### 校验发行包
+
+```bash
+# 1. 校验 SHA-256（在下载目录执行；缺少的文件会被忽略）
+sha256sum -c SHA256SUMS --ignore-missing
+
+# 2. 导入发布公钥
+gpg --import netgw-signing-key.asc
+
+# 3. 校验 RPM 签名（需要 rpm；已导入公钥即可）
+rpm --checksig netgw-<版本>-linux-amd64.rpm
+
+# 4. 校验 DEB 签名（发布包附带脚本，仅依赖 gpg 与 binutils 的 ar）
+chmod +x netgw-verify-deb-signature.sh
+./netgw-verify-deb-signature.sh netgw-<版本>-linux-amd64.deb
+```
+
+`dpkg -i` / `rpm -U` 在未导入公钥时会提示签名未知，导入上面公钥后不再提示。
 
 ### ZIP 便携式运行
 
@@ -280,7 +301,8 @@ git tag v1.1.0
 git push origin v1.1.0
 ```
 
-GitHub Actions 依次执行测试 → 6 平台构建 → 打包 ZIP/DEB/RPM → 产物校验 → 创建 Release。
+GitHub Actions 依次执行测试 → 6 平台构建 → 打包 ZIP/DEB/RPM → GPG 签名 deb/rpm →
+产物校验 → 生成 `SHA256SUMS` → 创建 Release。
 Release 说明自动汇总上个 Tag 以来的提交；发行包统一命名为 `netgw-<版本>-<平台>-<架构>.<扩展名>`。
 
 ## systemd 手动部署

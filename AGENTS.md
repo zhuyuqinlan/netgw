@@ -101,12 +101,18 @@ make release-zip VERSION=1.3.0
    ```
 
 4. `.github/workflows/release.yml` 自动执行：
-   测试 → 6 平台构建 → 打包 ZIP/DEB/RPM → 产物校验 → 创建 Release。
+   测试 → 6 平台构建 → 打包 ZIP/DEB/RPM → GPG 签名 deb/rpm → 产物校验 →
+   生成 `SHA256SUMS` → 创建 Release。
 5. Release 说明自动汇总上个 Tag 以来的提交，并附完整变更链接；已存在的
    Release 会覆盖资产并更新说明。
 6. 产物统一命名 `netgw-<版本>-<os>-<arch>.<ext>`，例如
    `netgw-1.2.0-linux-amd64.deb`；文件名、DEB/RPM 元数据与
    `netgw -version` 输出中的版本号必须一致。
+7. 发布签名密钥（无口令 RSA 4096）由 `scripts/gen-signing-key.sh` 生成，私钥
+   只存仓库 Actions secret `GPG_PRIVATE_KEY`，公钥在 Release 中以
+   `netgw-signing-key.asc` 分发；缺少 secret 时 verify 任务直接失败，不发布
+   未签名包。签名与校验脚本：`sign-artifacts.sh`、`verify-signatures.sh`、
+   `verify-deb-signature.sh`。
 
 ## 验证要求
 
